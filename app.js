@@ -6,7 +6,7 @@ const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const view = $('#view');
 
-const S = { db: null, me: lsGet('hakan.me'), user: null, disposeHero: null, filters: {}, chatMembers: [], openRoom: null, seenNotifs: new Set() };
+const S = { db: null, me: lsGet('hakan.me'), user: null, disposeHero: null, filters: {}, chatMembers: [], openRoom: null, seenNotifs: new Set(), attach: [] };
 let B; // backend (Supabase or local server)
 
 const DEFAULT_SETTINGS = {
@@ -43,6 +43,9 @@ const I = {
   door: '<path d="M5 3h14v18H5zM15 12v.5"/>', box: '<path d="M3 8l9-5 9 5v8l-9 5-9-5z"/><path d="M3 8l9 5 9-5M12 13v8"/>', activity: '<path d="M3 12h4l3-8 4 16 3-8h4"/>',
   mail: '<path d="M3 5h18v14H3z"/><path d="m3 6 9 7 9-7"/>', phone: '<path d="M12 18h.01M8 2h8a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z"/>', trash: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>',
   map: '<path d="M12 21s-7-6-7-11a7 7 0 0 1 14 0c0 5-7 11-7 11z"/><circle cx="12" cy="10" r="2.5"/>',
+  clip: '<path d="m20 11-8.5 8.5a5 5 0 0 1-7-7L13 4a3.5 3.5 0 0 1 5 5l-8.5 8.5a2 2 0 0 1-3-3L14 7"/>',
+  task: '<path d="M9 6h11M9 12h11M9 18h11"/><path d="m3.5 6 1.5 1.5L7.5 5M3.5 12l1.5 1.5L7.5 11M3.5 18l1.5 1.5L7.5 17"/>',
+  chat: '<path d="M4 5h16v11H9l-5 4z"/>',
 };
 
 /* ---------------- data access ---------------- */
@@ -159,7 +162,7 @@ async function saveSettings(patch) {
 // Sorts collections so a freshly loaded copy can be compared with the one on screen.
 function normalize(db) {
   const out = { ...db, settings: { ...DEFAULT_SETTINGS, ...(db.settings || {}) } };
-  for (const c of ['projects', 'rooms', 'materials', 'orders', 'files', 'messages', 'notifications']) out[c] = [...(db[c] || [])].sort((a, b) => a.id.localeCompare(b.id));
+  for (const c of ['projects', 'rooms', 'materials', 'orders', 'files', 'messages', 'notifications', 'tasks']) out[c] = [...(db[c] || [])].sort((a, b) => a.id.localeCompare(b.id));
   out.log = [...(db.log || [])].sort((a, b) => String(a.ts).localeCompare(String(b.ts)));
   return out;
 }
@@ -172,7 +175,8 @@ async function refresh() {
     S.db = fresh;
     lsSet('hakan.cache', JSON.stringify(S.db));
     const typing = view.contains(document.activeElement) && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
-    if (!typing) render(true);
+    const dragging = document.body.classList.contains('dragging-on'); // don't yank a card out from under a finger
+    if (!typing && !dragging) render(true);
     refreshOpenRoom();
     announceNew();
   } catch {}
@@ -284,10 +288,11 @@ function roomCard(r, { showProject = true } = {}) {
   </article>`;
 }
 
-function projectCard(p, plan = materialPlan()) {
+function projectCard(p, plan = materialPlan(), draggable = false) {
   const pr = progress(p.id), t = p.targetDate ? daysFromToday(p.targetDate) : null;
   const short = (plan.byProject.get(p.id) || []).some(l => l.status === 'short' || l.status === 'missing');
-  return `<article class="card proj tap" data-href="#/project/${encodeURIComponent(p.id)}">
+  return `<article class="card proj tap${draggable ? ' drag' : ''}" data-href="#/project/${encodeURIComponent(p.id)}" data-id="${esc(p.id)}">
+    ${draggable ? `<button class="grip" data-action="grip" aria-label="Drag to reorder" title="Drag to reorder"><i></i><i></i><i></i></button>` : ''}
     <div style="min-width:0">
       <div class="id">${esc(p.id)}</div>
       <h3 class="ellipsis">${esc(p.client)}</h3>
@@ -436,16 +441,46 @@ function timeline(entries) {
     </div></div>`).join('')}</div>` : '';
 }
 
-function viewProjects(q) {
-  const f = q.get('f') || 'all';
-  const term = (S.filters.projectSearch || '').toLowerCase();
-  // Open jobs first, soonest target date on top (jobs without a date after them, newest first);
-  // completed jobs drop to the bottom in the same order.
-  const all = [...S.db.projects].sort((a, b) =>
-    (projectStatus(a.id) === 'done') - (projectStatus(b.id) === 'done')
+// Projects page order. Automatic: open jobs first, soonest target date on top (jobs without a date
+// after them, newest first); completed jobs drop to the bottom in the same order.
+// Once someone drags a card, that order is saved for the whole team (settings.projectOrder) and kept.
+// Projects added later slot in next to where the automatic order would put them.
+function sortedProjects() {
+  const isDone = p => projectStatus(p.id) === 'done';
+  const auto = [...S.db.projects].sort((a, b) =>
+    isDone(a) - isDone(b)
     || !a.targetDate - !b.targetDate
     || (a.targetDate || '').localeCompare(b.targetDate || '')
     || sortById(b, a));
+  const saved = (set().projectOrder || []).filter(id => project(id));
+  if (!saved.length) return auto;
+  const pos = new Map(saved.map((id, i) => [id, i])), rank = new Map();
+  let next = saved.length;
+  for (let i = auto.length - 1; i >= 0; i--) {
+    const id = auto[i].id;
+    if (pos.has(id)) { next = pos.get(id); rank.set(id, next); } else rank.set(id, next - 0.5);
+  }
+  return auto.map((p, i) => ({ p, i }))
+    .sort((x, y) => isDone(x.p) - isDone(y.p) || rank.get(x.p.id) - rank.get(y.p.id) || x.i - y.i)
+    .map(x => x.p);
+}
+// Saves a new order for the cards on screen. With a filter or search only some cards show:
+// they swap among their own spots, everything else stays where it was.
+async function saveProjectOrder(visibleIds) {
+  const full = sortedProjects().map(p => p.id), shown = new Set(visibleIds);
+  let k = 0;
+  const next = full.map(id => shown.has(id) ? visibleIds[k++] : id);
+  if (next.join() === full.join()) return;
+  const old = set().projectOrder || [];
+  await saveSettings({ projectOrder: next });
+  render(true);
+  toast('Order saved', { label: 'Undo', fn: async () => { await saveSettings({ projectOrder: old }); render(true); } });
+}
+
+function viewProjects(q) {
+  const f = q.get('f') || 'all';
+  const term = (S.filters.projectSearch || '').toLowerCase();
+  const all = sortedProjects();
   const counts = { active: 0, new: 0, done: 0 };
   all.forEach(p => counts[projectStatus(p.id)]++);
   const list = all.filter(p => (f === 'all' || projectStatus(p.id) === f) && (!term || `${p.id} ${p.client} ${p.address}`.toLowerCase().includes(term)));
@@ -455,7 +490,10 @@ function viewProjects(q) {
   <div class="chips">
     ${[['all', 'All'], ['active', 'In progress'], ['new', 'Not started'], ['done', 'Completed']].map(([k, l]) => `<a class="chip ${f === k ? 'on' : ''}" href="#/projects?f=${k}">${l}<span class="n">${k === 'all' ? all.length : counts[k]}</span></a>`).join('')}
   </div>
-  <div class="list grid-2" style="margin-top:10px">${(plan => list.map(p => projectCard(p, plan)))(materialPlan()).join('') || empty('No projects here', term ? 'Try a different search.' : 'Start a new job to begin tracking it.', { action: 'new-project', label: 'New project' })}</div>`;
+  ${list.length > 1 ? `<div class="order-note small muted">${(set().projectOrder || []).length
+    ? `Your custom order · <button class="linkish" data-action="reset-project-order">Reset to automatic</button>`
+    : 'Sorted by target date · drag <b>⋮⋮</b> to reorder'}</div>` : ''}
+  <div class="list grid-2" id="proj-list" style="margin-top:10px">${(plan => list.map(p => projectCard(p, plan, list.length > 1)))(materialPlan()).join('') || empty('No projects here', term ? 'Try a different search.' : 'Start a new job to begin tracking it.', { action: 'new-project', label: 'New project' })}</div>`;
 }
 
 function viewProject(id) {
@@ -486,6 +524,14 @@ function viewProject(id) {
     <div class="section-head"><h2>Rooms</h2><span class="small muted">${rooms.length} total</span></div>
     <div class="list">${rooms.map(r => roomCard(r, { showProject: false })).join('') || empty('No rooms yet', 'Add the kitchen, closets, baths… each room moves through the stages on its own.', { action: 'add-rooms', label: 'Add rooms', data: `data-id="${esc(id)}"` })}</div>
   </section>
+
+  ${(() => {
+    const ts = allTasks().filter(t => t.projectId === p.id).sort(taskSort);
+    return `<section class="section">
+      <div class="section-head"><h2>Tasks</h2><button class="link" data-action="new-task" data-project="${esc(p.id)}" style="font-weight:600;color:var(--taupe-700)">+ New task</button></div>
+      <div class="list">${ts.map(taskCard).join('') || '<div class="row-empty">No tasks for this job yet.</div>'}</div>
+    </section>`;
+  })()}
 
   ${jobMaterials(p)}
 
@@ -717,6 +763,7 @@ function matCard(m, plan = materialPlan()) {
 /* ---------------- notifications ---------------- */
 function notifTitle(n) {
   if (n.type === 'test') return 'Test notification';
+  if (n.type === 'task') return `${n.by || 'Someone'} assigned you a task`;
   return n.type === 'mention'
     ? `${n.by || 'Someone'} tagged you · ${n.room}${n.client ? `, ${n.client}` : ''}`
     : `${n.room}${n.client ? ` · ${n.client}` : ''} is ready for ${stage(n.to).name}`;
@@ -730,6 +777,10 @@ async function openNotification(id) {
   const n = myNotifications().find(x => x.id === id); if (!n) return;
   if (!n.read) { n.read = true; paintBell(); B.update('notifications', n).catch(() => {}); render(true); }
   if (n.type === 'test') return;
+  if (n.type === 'task') {
+    if (!taskById(n.taskId)) return toast('That task was deleted');
+    location.hash = `#/task/${encodeURIComponent(n.taskId)}`; return;
+  }
   if (!S.db.rooms.some(r => r.id === n.roomId)) return toast('That room no longer exists');
   if (!location.hash.startsWith('#/project/')) location.hash = `#/project/${encodeURIComponent(n.projectId)}`;
   setTimeout(() => sheetRoom(n.roomId, n.type === 'mention' ? 'chat' : 'overview'), 60);
@@ -812,15 +863,212 @@ function viewNotifications() {
     <div class="eyebrow" style="margin-bottom:8px">${new Date(d).toLocaleDateString(undefined, { weekday: 'long', month: 'short', day: 'numeric' })}</div>
     <div class="card notif-list">${ns.map(n => `
       <button class="notif ${n.read ? '' : 'unread'}" data-action="open-notif" data-id="${esc(n.id)}">
-        <span class="notif-ico ${n.type}">${n.type === 'mention' ? '@' : n.type === 'test' ? '✓' : icon(I.arrow)}</span>
+        <span class="notif-ico ${n.type}">${n.type === 'mention' ? '@' : n.type === 'test' ? '✓' : n.type === 'task' ? icon(I.task) : icon(I.arrow)}</span>
         <span class="grow" style="min-width:0">
           <span class="title" style="display:block">${esc(notifTitle(n))}</span>
-          ${n.type === 'mention' ? `<span class="sub notif-text">“${esc(n.text)}”</span>` : n.type === 'test' ? `<span class="sub">${esc(n.text)}</span>` : `<span class="sub">${esc(n.by || 'Someone')} moved it from ${esc(shortStage(n.from))} → ${esc(stage(n.to).name)}</span>`}
+          ${n.type === 'mention' ? `<span class="sub notif-text">“${esc(n.text)}”</span>` : n.type === 'test' || n.type === 'task' ? `<span class="sub">${esc(n.text)}</span>` :`<span class="sub">${esc(n.by || 'Someone')} moved it from ${esc(shortStage(n.from))} → ${esc(stage(n.to).name)}</span>`}
           <span class="when">${timeAgo(n.ts)}</span>
         </span>
         ${n.read ? '' : '<span class="dot" style="background:var(--bad)"></span>'}
       </button>`).join('')}</div>
   </section>`).join('') || empty('No notifications yet', 'When someone tags you in a room chat, or a room reaches your stage, it shows up here.')}`;
+}
+
+/* ---------------- tasks ---------------- */
+const allTasks = () => S.db.tasks || [];
+const taskById = id => allTasks().find(t => t.id === id);
+const taskFiles = id => (S.db.files || []).filter(f => f.taskId === id).sort((a, b) => String(b.ts).localeCompare(String(a.ts)));
+const myOpenTasks = () => allTasks().filter(t => !t.done && (t.assignees || []).includes(S.me));
+const openProjectList = () => [...S.db.projects].filter(p => projectStatus(p.id) !== 'done')
+  .sort((a, b) => !a.targetDate - !b.targetDate || (a.targetDate || '').localeCompare(b.targetDate || '') || sortById(a, b));
+// Open tasks first, soonest due date on top; done tasks last, most recently finished first.
+const taskSort = (a, b) => !!a.done - !!b.done
+  || (a.done ? String(b.doneAt || '').localeCompare(String(a.doneAt || '')) : (!a.dueDate - !b.dueDate || (a.dueDate || '').localeCompare(b.dueDate || '')))
+  || String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
+
+function dueBadge(t) {
+  if (!t.dueDate) return '';
+  const d = daysFromToday(t.dueDate);
+  if (t.done) return `<span class="badge">Due ${fmtDate(t.dueDate)}</span>`;
+  const label = d < 0 ? `Overdue · ${fmtDate(t.dueDate)}` : d === 0 ? 'Due today' : d === 1 ? 'Due tomorrow' : `Due ${fmtDate(t.dueDate)}`;
+  return `<span class="badge ${d < 0 ? 'bad' : d <= 2 ? 'warn' : ''}">${label}</span>`;
+}
+const avatarStack = names => `<span class="avatars">${names.slice(0, 4).map(n => `<span class="mini-av" title="${esc(n)}">${initials(n)}</span>`).join('')}${names.length > 4 ? `<span class="mini-av more">+${names.length - 4}</span>` : ''}</span>`;
+
+function taskCard(t) {
+  const p = t.projectId && project(t.projectId), nf = taskFiles(t.id).length, people = t.assignees || [];
+  return `<article class="card task-card ${t.done ? 'done' : ''}">
+    <button class="task-check" data-action="task-done" data-id="${esc(t.id)}" aria-label="${t.done ? 'Reopen' : 'Mark done'}: ${esc(t.title)}">${t.done ? '✓' : ''}</button>
+    <div class="grow" style="min-width:0">
+      <a class="task-title" href="#/task/${encodeURIComponent(t.id)}">${esc(t.title)}</a>
+      <div class="task-meta">
+        ${dueBadge(t)}
+        ${p ? `<a class="badge dark" href="#/project/${encodeURIComponent(p.id)}">${esc(p.client)}</a>` : ''}
+        ${nf ? `<span class="badge">${icon(I.clip)}${nf} file${nf > 1 ? 's' : ''}</span>` : ''}
+      </div>
+      ${people.length ? `<div class="task-people">${avatarStack(people)}<span class="sub ellipsis">${people.map(esc).join(', ')}</span></div>` : '<div class="sub">Not assigned yet</div>'}
+    </div>
+  </article>`;
+}
+
+function viewTasks(q) {
+  const f = q.get('f') || 'mine';
+  const lists = {
+    mine: allTasks().filter(t => !t.done && (t.assignees || []).includes(S.me)),
+    created: allTasks().filter(t => t.createdBy === S.me),
+    open: allTasks().filter(t => !t.done),
+    done: allTasks().filter(t => t.done),
+  };
+  const list = [...lists[f] || lists.mine].sort(taskSort);
+  const emptyText = {
+    mine: ['Nothing assigned to you', 'Tasks someone gives you show up here, and you get a notification.'],
+    created: ['You haven’t created any tasks', 'Tap “New task” to give someone a job.'],
+    open: ['No open tasks', 'Everything is done. Nice work.'],
+    done: ['No finished tasks yet', 'Tasks marked done move here.'],
+  }[f] || ['No tasks', ''];
+  return `
+  <div class="page-title"><h1>Tasks</h1><button class="btn sm" data-action="new-task">${icon(I.plus)}New task</button></div>
+  <div class="chips">
+    ${[['mine', 'Assigned to me'], ['created', 'Created by me'], ['open', 'All open'], ['done', 'Done']].map(([k, l]) => `<a class="chip ${f === k ? 'on' : ''}" href="#/tasks?f=${k}">${l}<span class="n">${lists[k].length}</span></a>`).join('')}
+  </div>
+  <div class="list grid-2" style="margin-top:10px">${list.map(taskCard).join('') || empty(emptyText[0], emptyText[1], { action: 'new-task', label: 'New task' })}</div>`;
+}
+
+function viewTask(id) {
+  const t = taskById(id);
+  if (!t) return `<a class="back" href="#/tasks">${icon(I.chevL)}Tasks</a>${empty('Task not found', 'It may have been deleted.')}`;
+  const people = t.assignees || [], others = set().people.map(p => p.name).filter(n => !people.includes(n));
+  const p = t.projectId && project(t.projectId), pr = p && progress(p.id);
+  const projectOptions = [...new Set([...(p ? [p] : []), ...openProjectList()])];
+  return `
+  <a class="back" href="#/tasks">${icon(I.chevL)}Tasks</a>
+  <div class="detail-head task-head ${t.done ? 'done' : ''}">
+    <div style="min-width:0;position:relative;z-index:1">
+      <div class="eyebrow">${t.done ? 'Done' : 'Task'}${t.createdBy ? ` · created by ${esc(t.createdBy)}` : ''}</div>
+      <h1>${esc(t.title)}</h1>
+      <div class="sub">${t.dueDate ? `Due ${fmtDate(t.dueDate)} (${rel(t.dueDate)})` : 'No due date'}${p ? ` · ${esc(p.client)}` : ''}</div>
+      <button class="docs-btn" data-action="task-done" data-id="${esc(t.id)}">${t.done ? '↺ Reopen task' : '✓ Mark done'}</button>
+    </div>
+  </div>
+
+  <section class="section">
+    <div class="section-head"><h2>Assigned to</h2><span class="small muted">${people.length} ${people.length === 1 ? 'person' : 'people'}</span></div>
+    <div class="card">
+      <div class="person-chips">${people.map(n => `<span class="person-chip"><span class="mini-av">${initials(n)}</span>${esc(n)}<button data-action="task-remove-person" data-id="${esc(t.id)}" data-name="${esc(n)}" aria-label="Remove ${esc(n)}">×</button></span>`).join('') || '<span class="sub">Nobody yet. Add people below.</span>'}</div>
+      ${others.length ? `<div class="eyebrow" style="margin:14px 0 8px">Add people</div>
+      <div class="pick">${others.map(n => `<button data-action="task-add-person" data-id="${esc(t.id)}" data-name="${esc(n)}">+ ${esc(n)}</button>`).join('')}</div>` : ''}
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="section-head"><h2>Project</h2>${p ? `<a class="link" href="#/project/${encodeURIComponent(p.id)}">Open project</a>` : ''}</div>
+    <div class="card form">
+      <label class="field"><span>Attach an open project</span>
+        <select id="task-project"><option value="">— No project —</option>${projectOptions.map(o => `<option value="${esc(o.id)}" ${o.id === t.projectId ? 'selected' : ''}>${esc(o.client)} · ${esc(o.id)}</option>`).join('')}</select>
+      </label>
+      ${p ? `<a class="task-project tap" href="#/project/${encodeURIComponent(p.id)}">
+        ${ring(pr.pct)}
+        <span class="grow" style="min-width:0"><span class="title ellipsis" style="display:block">${esc(p.client)}</span>
+        <span class="sub" style="display:block">${[p.address, p.targetDate ? `target ${fmtDate(p.targetDate)}` : '', `${pr.total} room${pr.total === 1 ? '' : 's'}`].filter(Boolean).map(esc).join(' · ')}</span></span>
+      </a>` : ''}
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="section-head"><h2>Files</h2><span class="small muted">${taskFiles(t.id).length || ''}</span></div>
+    <label class="btn block ghost add-files">${icon(I.upload)}Add files
+      <input type="file" id="task-file-input" multiple hidden accept=".pdf,.xxl,image/*,video/*">
+    </label>
+    <div class="small muted" style="margin:6px 2px 8px">PDF, XXL, photos and videos · up to 50 MB each</div>
+    <div id="task-file-uploading" class="stepper"></div>
+    <div id="task-file-list" class="stepper">${fileList(null, taskFiles(t.id), false)}</div>
+  </section>
+
+  <section class="section">
+    <div class="section-head"><h2>Details</h2></div>
+    <form class="card form" id="task-form">
+      ${field('Title', 'title', t.title, 'text', 'required maxlength="140"')}
+      ${field('Due date', 'dueDate', t.dueDate, 'date')}
+      ${field('Notes', 'notes', t.notes, 'textarea', 'placeholder="Anything the team should know"')}
+      <button class="btn block" type="submit">Save changes</button>
+    </form>
+  </section>
+
+  <section class="section">
+    <div class="small muted">${t.createdBy ? `Created by ${esc(t.createdBy)} · ` : ''}${t.createdAt ? timeAgo(t.createdAt) : ''}${t.done && t.doneBy ? ` · Done by ${esc(t.doneBy)} · ${timeAgo(t.doneAt)}` : ''}</div>
+    <button class="btn danger block" data-action="delete-task" data-id="${esc(t.id)}" style="margin-top:12px">${icon(I.trash)}Delete task</button>
+  </section>`;
+}
+
+// Hooks up the task page's form, project picker and file upload after it renders.
+function wireTaskPage(id) {
+  const t = taskById(id); if (!t) return;
+  const form = $('#task-form');
+  if (form) form.onsubmit = async e => {
+    e.preventDefault();
+    const d = formData(form);
+    if (!d.title.trim()) return toast('Give the task a title');
+    await saveTask({ ...taskById(id), title: d.title.trim(), dueDate: d.dueDate, notes: d.notes });
+    toast('Task saved'); render(true);
+  };
+  const sel = $('#task-project');
+  if (sel) sel.onchange = async () => { await saveTask({ ...taskById(id), projectId: sel.value }); toast(sel.value ? 'Project attached' : 'Project removed'); render(true); };
+  const input = $('#task-file-input');
+  if (input) input.onchange = async e => {
+    const files = [...e.target.files]; e.target.value = '';
+    for (const file of files) await uploadTaskFile(taskById(id), file, $('#task-file-uploading'));
+  };
+  signFileLinks(view);
+}
+
+// Saves a task and notifies anyone newly assigned to it.
+async function saveTask(next) {
+  const before = taskById(next.id);
+  const added = (next.assignees || []).filter(n => !(before?.assignees || []).includes(n));
+  await save('tasks', next);
+  const p = next.projectId && project(next.projectId);
+  for (const name of added) {
+    await notify(name, {
+      type: 'task', taskId: next.id, projectId: next.projectId || '', client: p?.client || '',
+      title: `${S.me || 'Someone'} assigned you a task`,
+      text: `${next.title}${next.dueDate ? ` · due ${fmtDate(next.dueDate)}` : ''}${p ? ` · ${p.client}` : ''}`,
+    });
+  }
+  if (added.filter(n => n !== S.me).length) toast(`Notified ${added.filter(n => n !== S.me).join(', ')}`);
+}
+
+function sheetNewTask(projectId = '') {
+  const people = set().people.map(p => p.name), picked = new Set();
+  openSheet(`
+    <div class="sheet-head"><div><div class="eyebrow">New task</div><h2>What needs doing?</h2></div></div>
+    <form class="form" id="newtask-form">
+      ${field('Title *', 'title', '', 'text', 'required maxlength="140" placeholder="e.g. Order hinges for the BENIGNUS kitchen" autocomplete="off"')}
+      <div class="field"><span>Assign to (tap one or more)</span>
+        <div class="pick" id="nt-people">${people.map(n => `<button type="button" data-p="${esc(n)}">${esc(n)}</button>`).join('')}</div>
+      </div>
+      ${field('Due date', 'dueDate', '', 'date')}
+      <label class="field"><span>Project</span><select name="projectId"><option value="">— No project —</option>${openProjectList().map(p => `<option value="${esc(p.id)}" ${p.id === projectId ? 'selected' : ''}>${esc(p.client)} · ${esc(p.id)}</option>`).join('')}</select></label>
+      ${field('Notes', 'notes', '', 'textarea', 'placeholder="Details, measurements, links…"')}
+      <button class="btn block" type="submit" style="height:52px">Create task</button>
+      <div class="small muted" style="text-align:center">You can add files after creating it.</div>
+    </form>`, sheet => {
+    $('#nt-people', sheet).onclick = e => {
+      const b = e.target.closest('[data-p]'); if (!b) return;
+      picked.has(b.dataset.p) ? picked.delete(b.dataset.p) : picked.add(b.dataset.p);
+      b.classList.toggle('on', picked.has(b.dataset.p)); buzz();
+    };
+    $('#newtask-form', sheet).onsubmit = async e => {
+      e.preventDefault();
+      const d = formData(e.target);
+      if (!d.title.trim()) return;
+      const id = 'T' + Date.now().toString(36).toUpperCase();
+      const t = { id, title: d.title.trim(), dueDate: d.dueDate, notes: d.notes, projectId: d.projectId, assignees: [...picked], done: false, createdBy: S.me || '', createdAt: new Date().toISOString() };
+      await saveTask(t);
+      closeSheet(); location.hash = `#/task/${encodeURIComponent(id)}`;
+      if (!picked.size) toast('Task created — add people to assign it');
+    };
+    setTimeout(() => $('[name=title]', sheet).focus(), 350);
+  });
 }
 
 function viewActivity() {
@@ -931,14 +1179,52 @@ function chatList(roomId) {
       <span class="num">${initials(m.by)}</span>
       <div class="grow" style="min-width:0">
         <div class="lrow-head"><span class="nm">${mine ? 'You' : esc(m.by)}</span><span class="ow">${when}</span>${mine ? `<button class="lrow-del" data-action="delete-msg" data-id="${esc(m.id)}" aria-label="Delete message">${icon(I.trash)}</button>` : ''}</div>
-        <div class="crow-text">${chatText(m.text)}</div>
+        ${m.text ? `<div class="crow-text">${chatText(m.text)}</div>` : ''}
+        ${m.files?.length ? `<div class="msg-files">${m.files.map(fid => { const f = S.db.files.find(x => x.id === fid); return f ? fileChip(f) : '<span class="fchip gone">📎 file deleted</span>'; }).join('')}</div>` : ''}
       </div>
     </div>`;
   }).join('');
 }
+
+// A file as a small tappable chip (preview + name). In the message box it gets an × instead.
+function fileChip(f, removable = false) {
+  const kind = fileKind(f), label = kind === 'image' ? 'IMG' : kind === 'video' ? 'VID' : (f.type || '').toUpperCase().slice(0, 4);
+  const thumb = `<span class="fchip-thumb ${kind}">${kind === 'image' || kind === 'video' ? `<img data-thumb="${esc(f.id)}" alt="" hidden>` : ''}<span>${esc(label)}</span></span>`;
+  return removable
+    ? `<span class="fchip">${thumb}<span class="fchip-name">${esc(f.name)}</span><button type="button" class="fchip-x" data-unpick="${esc(f.id)}" aria-label="Remove ${esc(f.name)}">×</button></span>`
+    : `<a class="fchip" data-file="${esc(f.id)}" href="#" target="_blank" rel="noopener">${thumb}<span class="fchip-name">${esc(f.name)}</span></a>`;
+}
+
+// Fills in previews for <img data-thumb> that aren't inside a file link (picker and message-box chips).
+async function fillThumbs(root) {
+  for (const img of $$('img[data-thumb]:not([src])', root)) {
+    if (img.closest('a[data-file]')) continue;
+    const f = S.db.files.find(x => x.id === img.dataset.thumb); if (!f) continue;
+    const path = f.thumbPath || (fileKind(f) === 'image' ? f.path : '');
+    if (!path) continue;
+    img.onload = () => { img.hidden = false; }; img.onerror = () => img.remove();
+    try { img.src = await B.fileUrl(path); } catch { /* label stays */ }
+  }
+}
+
+// Redraws the files attached to the message being written, and the 📎 picker list.
+function paintAttach() {
+  const chat = $('#chat-form'); if (!chat || !S.openRoom) return;
+  S.attach = S.attach.filter(id => S.db.files.some(f => f.id === id));
+  const chips = $('#attach-chips', chat), picker = $('#attach-picker', chat);
+  chips.innerHTML = S.attach.map(id => fileChip(S.db.files.find(f => f.id === id), true)).join('');
+  const files = roomFiles(S.openRoom.id);
+  picker.innerHTML = `<div class="attach-head">Attach files from this room</div>` + (files.map(f => `
+    <button type="button" class="pick-file ${S.attach.includes(f.id) ? 'on' : ''}" data-pick="${esc(f.id)}">
+      ${fileChip(f, true).replace(/<button[\s\S]*<\/button>/, '').replace('class="fchip"', 'class="fchip plain"')}
+      <span class="pick-check">${S.attach.includes(f.id) ? '✓' : '+'}</span>
+    </button>`).join('') || '<div class="row-empty">No files in this room yet. Add them with “Add files” above.</div>');
+  $('.attach-btn', chat).classList.toggle('on', !picker.hidden || S.attach.length > 0);
+  fillThumbs(chat);
+}
 // Room files as rows, styled like the stage list. Photos show a small preview.
-function fileList(roomId) {
-  const files = roomFiles(roomId);
+// Files as rows. Rooms pass their id; tasks pass their own file list (and no chat button).
+function fileList(roomId, files = roomFiles(roomId), discuss = canChat()) {
   return files.map(f => {
     const kind = fileKind(f), label = kind === 'image' ? 'IMG' : kind === 'video' ? 'VID' : (f.type || '').toUpperCase().slice(0, 4);
     return `<div class="lrow frow">
@@ -946,6 +1232,7 @@ function fileList(roomId) {
         <span class="num fthumb ${kind}">${kind === 'image' || kind === 'video' ? `<img data-thumb="${esc(f.id)}" alt="" hidden>` : ''}<span>${esc(label)}</span>${kind === 'video' ? '<i class="play" aria-hidden="true"></i>' : ''}</span>
         <span class="grow" style="min-width:0"><span class="nm ellipsis">${esc(f.name)}</span><span class="ow">${fmtSize(f.size || 0)} · ${esc(f.by || '')} · ${fmtDate((f.ts || '').slice(0, 10))}</span></span>
       </a>
+      ${discuss ? `<button class="lrow-del lrow-edit" data-action="discuss-file" data-id="${esc(f.id)}" aria-label="Talk about ${esc(f.name)} in chat">${icon(I.chat)}</button>` : ''}
       <button class="lrow-del lrow-edit" data-action="rename-file" data-id="${esc(f.id)}" aria-label="Rename ${esc(f.name)}">${icon(I.edit)}</button>
       <button class="lrow-del" data-action="delete-file" data-id="${esc(f.id)}" aria-label="Delete ${esc(f.name)}">${icon(I.trash)}</button>
     </div>`;
@@ -965,8 +1252,10 @@ function refreshOpenRoom() {
   if (list) {
     const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
     list.innerHTML = chatList(o.id);
+    signFileLinks(list);
     if (atBottom) list.scrollTop = list.scrollHeight;
   }
+  if ($('#chat-form')) paintAttach();
   const files = $('#file-list'); // left alone while someone is typing a new file name
   if (files && !$('.rename-box', files)) { files.innerHTML = fileList(o.id); signFileLinks(files); }
   const n = (sel, v) => { const el = $(sel); if (el) el.textContent = v || ''; };
@@ -1009,7 +1298,10 @@ function sheetRoom(id, tab = 'overview') {
         <div id="chat-list" class="stepper chat-list">${chatList(r.id)}</div>
         <form id="chat-form" class="chat-compose">
           <div class="tag-row">${chatPeople().filter(p => p.email.toLowerCase() !== myEmail()).map(p => `<button type="button" data-tag="${esc(p.name)}">@${esc(p.name)}</button>`).join('')}</div>
+          <div id="attach-chips" class="attach-chips"></div>
+          <div id="attach-picker" class="attach-picker" hidden></div>
           <div class="compose-row">
+            <button type="button" class="attach-btn" aria-label="Attach a file from this room">${icon(I.clip)}</button>
             <textarea name="text" rows="1" placeholder="Message… tap a name to tag" aria-label="Message"></textarea>
             <button class="send" type="submit" aria-label="Send">${icon('<path d="M4 12 20 4l-6 16-3-7z"/>')}</button>
           </div>
@@ -1070,8 +1362,10 @@ function sheetRoom(id, tab = 'overview') {
     };
 
     signFileLinks(sheet);
-    // A link that isn't ready yet (slow connection) opens the file once its address arrives.
-    $('#file-list', sheet).addEventListener('click', e => {
+    S.attach = [];
+    if ($('#chat-form', sheet)) paintAttach();
+    // A file link (list or chat chip) that isn't ready yet (slow connection) opens once its address arrives.
+    sheet.addEventListener('click', e => {
       const a = e.target.closest('a[data-file]');
       if (a && !a.dataset.signed) { e.preventDefault(); openFile(a.dataset.file); }
     });
@@ -1092,27 +1386,42 @@ function sheetRoom(id, tab = 'overview') {
         ta.value = before + (before && !/\s$/.test(before) ? ' ' : '') + tag + ta.value.slice(pos);
         ta.focus(); grow(); buzz();
       };
+      // 📎 opens a list of this room's files to attach; chips above the box can be removed with ×.
+      $('.attach-btn', chat).onclick = () => { const pk = $('#attach-picker', chat); pk.hidden = !pk.hidden; paintAttach(); };
+      $('#attach-picker', chat).onclick = e => {
+        const b = e.target.closest('[data-pick]'); if (!b) return;
+        const id = b.dataset.pick;
+        S.attach = S.attach.includes(id) ? S.attach.filter(x => x !== id) : [...S.attach, id];
+        buzz(); paintAttach();
+      };
+      $('#attach-chips', chat).onclick = e => {
+        const b = e.target.closest('[data-unpick]'); if (!b) return;
+        S.attach = S.attach.filter(x => x !== b.dataset.unpick); paintAttach();
+      };
       chat.onsubmit = async e => {
         e.preventDefault();
-        const text = ta.value.trim(); if (!text) return;
-        ta.value = ''; grow();
-        await sendMessage(r, text);
+        const text = ta.value.trim(), files = S.attach.filter(id => S.db.files.some(f => f.id === id));
+        if (!text && !files.length) return;
+        ta.value = ''; grow(); S.attach = []; $('#attach-picker', chat).hidden = true; paintAttach();
+        await sendMessage(r, text, files);
       };
     }
   });
 }
 
-async function sendMessage(r, text) {
+async function sendMessage(r, text, files = []) {
   const mentions = chatPeople().filter(p => new RegExp(`@${p.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(text)).map(p => p.name);
-  const m = { id: uid(), roomId: r.id, projectId: r.projectId, by: S.me || '', byEmail: myEmail(), text, ts: new Date().toISOString(), mentions };
+  const m = { id: uid(), roomId: r.id, projectId: r.projectId, by: S.me || '', byEmail: myEmail(), text, files, ts: new Date().toISOString(), mentions };
   S.db.messages.push(m);
   refreshOpenRoom();
   const list = $('#chat-list'); if (list) list.scrollTop = list.scrollHeight;
   try { await B.insert('messages', m); }
   catch { S.db.messages = S.db.messages.filter(x => x.id !== m.id); refreshOpenRoom(); toast('Message not sent — check connection'); return; }
   const p = project(r.projectId);
+  const attached = files.map(id => S.db.files.find(f => f.id === id)?.name).filter(Boolean);
+  const preview = [text.slice(0, 140), ...attached.map(n => `📎 ${n}`)].filter(Boolean).join(' ');
   for (const name of mentions) {
-    await notify(name, { type: 'mention', roomId: r.id, projectId: r.projectId, room: r.name, client: p?.client || '', text: text.slice(0, 140) });
+    await notify(name, { type: 'mention', roomId: r.id, projectId: r.projectId, room: r.name, client: p?.client || '', text: preview });
   }
   if (mentions.length) toast(`Pinged ${mentions.join(', ')}`);
 }
@@ -1144,7 +1453,11 @@ async function makeThumb(file, kind) {
   } catch { return null; } finally { URL.revokeObjectURL(url); }
 }
 
-async function uploadRoomFile(r, file, statusEl) {
+const uploadRoomFile = (r, file, statusEl) => uploadFileTo({ roomId: r.id, projectId: r.projectId, folder: `${r.projectId}/${r.id}` }, file, statusEl);
+const uploadTaskFile = (t, file, statusEl) => uploadFileTo({ taskId: t.id, projectId: t.projectId || '', folder: `tasks/${t.id}` }, file, statusEl);
+
+// Uploads one file for a room or a task: { roomId | taskId, projectId, folder }.
+async function uploadFileTo(target, file, statusEl) {
   const ext = fileExt(file);
   if (!FILE_TYPES.includes(ext)) return toast(`${file.name}: only PDF, XXL, photos and videos can be added`);
   if (file.size > MAX_FILE) return toast(`${file.name} is larger than 50 MB${FILE_KINDS[ext] === 'video' ? ' — trim the video or share it through Project Documents' : ''}`);
@@ -1155,7 +1468,7 @@ async function uploadRoomFile(r, file, statusEl) {
   statusEl?.appendChild(row);
   const name = file.name.includes('.') ? file.name : `${file.name || 'photo'}.${ext}`;
   const safe = name.normalize('NFKD').replace(/[^\w.\-]+/g, '_').slice(-80);
-  const path = `${r.projectId}/${r.id}/${uid()}-${safe}`;
+  const path = `${target.folder}/${uid()}-${safe}`;
   file = file.name === name ? file : new File([file], name, { type: file.type });
   try {
     await B.uploadFile(path, file);
@@ -1167,7 +1480,8 @@ async function uploadRoomFile(r, file, statusEl) {
         await B.uploadFile(thumbPath, new File([thumb], 'thumb.jpg', { type: 'image/jpeg' })).catch(() => { thumbPath = ''; });
       }
     }
-    await save('files', { id: uid(), roomId: r.id, projectId: r.projectId, name: file.name, path, thumbPath, size: file.size, type: ext, by: S.me || '', ts: new Date().toISOString() });
+    const { folder, ...owner } = target;
+    await save('files', { id: uid(), ...owner, name: file.name, path, thumbPath, size: file.size, type: ext, by: S.me || '', ts: new Date().toISOString() });
     toast(`${file.name} added`);
   } catch (e) {
     toast(`Could not upload ${file.name}`);
@@ -1247,8 +1561,10 @@ function renameFile(btn) {
 }
 
 // Deletes a room's files from storage too (so they stop using space).
-async function deleteRoomFiles(roomId) {
-  for (const f of roomFiles(roomId)) {
+const deleteRoomFiles = roomId => deleteFiles(roomFiles(roomId));
+const deleteTaskFiles = taskId => deleteFiles(taskFiles(taskId));
+async function deleteFiles(list) {
+  for (const f of list) {
     await B.deleteFile(f.path).catch(() => {});
     if (f.thumbPath) await B.deleteFile(f.thumbPath).catch(() => {});
     await remove('files', f.id).catch(() => {});
@@ -1401,6 +1717,7 @@ function sheetQuickAdd() {
   openSheet(`
     <div class="sheet-head"><h2>What do you want to add?</h2></div>
     <div class="qa">
+      <button data-action="new-task" style="grid-column:1/-1"><span class="ico">${icon(I.task)}</span><b>Task</b><span>Give someone a job, with a due date and files</span></button>
       <button data-action="new-project"><span class="ico">${icon(I.folder)}</span><b>New project</b><span>A new client job</span></button>
       <button data-action="pick-project"><span class="ico">${icon(I.door)}</span><b>Rooms</b><span>Add rooms to a job</span></button>
       <button data-action="new-material"><span class="ico">${icon(I.layers)}</span><b>Material</b><span>New sheet goods</span></button>
@@ -1576,6 +1893,39 @@ const actions = {
   },
   'open-file': el => openFile(el.dataset.id),
   'rename-file': el => renameFile(el),
+  'new-task': el => sheetNewTask(el.dataset.project || ''),
+  'task-done': async el => {
+    const t = taskById(el.dataset.id); if (!t) return;
+    const done = !t.done;
+    await saveTask({ ...t, done, doneAt: done ? new Date().toISOString() : '', doneBy: done ? S.me || '' : '' });
+    buzz(); if (done) celebrate();
+    render(true); toast(done ? 'Task done ✓' : 'Task reopened', { label: 'Undo', fn: async () => { await saveTask({ ...taskById(t.id), done: t.done, doneAt: t.doneAt || '', doneBy: t.doneBy || '' }); render(true); } });
+  },
+  'task-add-person': async el => {
+    const t = taskById(el.dataset.id); if (!t) return;
+    await saveTask({ ...t, assignees: [...new Set([...(t.assignees || []), el.dataset.name])] });
+    buzz(); render(true);
+  },
+  'task-remove-person': async el => {
+    const t = taskById(el.dataset.id); if (!t) return;
+    await saveTask({ ...t, assignees: (t.assignees || []).filter(n => n !== el.dataset.name) });
+    render(true); toast(`${el.dataset.name} removed from the task`);
+  },
+  'delete-task': async el => {
+    const t = taskById(el.dataset.id); if (!t) return;
+    const n = taskFiles(t.id).length;
+    if (!confirm(`Delete “${t.title}”${n ? ` and its ${n} file${n > 1 ? 's' : ''}` : ''}? This cannot be undone.`)) return;
+    await deleteTaskFiles(t.id);
+    await remove('tasks', t.id);
+    location.hash = '#/tasks'; toast('Task deleted');
+  },
+  // 💬 on a file: attach it to a new chat message and jump to the message box.
+  'discuss-file': el => {
+    if (!S.attach.includes(el.dataset.id)) S.attach.push(el.dataset.id);
+    paintAttach(); buzz();
+    $('#room-chat')?.scrollIntoView({ block: 'end', behavior: 'smooth' });
+    setTimeout(() => $('#chat-form textarea')?.focus({ preventScroll: true }), 350);
+  },
   'delete-file': async el => {
     const f = S.db.files.find(x => x.id === el.dataset.id); if (!f || !confirm(`Delete ${f.name}? This cannot be undone.`)) return;
     try { await B.deleteFile(f.path); } catch { /* the record is removed even if the stored copy was already gone */ }
@@ -1636,6 +1986,60 @@ const actions = {
   },
 };
 
+actions.grip = () => {}; // the drag handle: a tap on it must not open the project
+actions['reset-project-order'] = async () => {
+  const old = set().projectOrder || [];
+  await saveSettings({ projectOrder: [] }); render(true);
+  toast('Back to automatic order', { label: 'Undo', fn: async () => { await saveSettings({ projectOrder: old }); render(true); } });
+};
+
+// Drag a project card by its ⋮⋮ handle to move it up or down (works with finger or mouse).
+// The card moves live under the finger; letting go saves the new order for the team.
+document.addEventListener('pointerdown', e => {
+  const grip = e.target.closest('#proj-list .grip'); if (!grip || e.button > 0) return;
+  e.preventDefault();
+  const card = grip.closest('.proj'), list = card.parentElement;
+  const before = $$('.proj', list).map(c => c.dataset.id);
+  let y = e.clientY, x = e.clientX, raf = 0, ended = false;
+  card.classList.add('dragging'); document.body.classList.add('dragging-on'); buzz();
+  const place = () => {
+    card.style.visibility = 'hidden';
+    const over = document.elementFromPoint(x, y)?.closest('#proj-list .proj');
+    card.style.visibility = '';
+    if (!over || over === card) return;
+    const r = over.getBoundingClientRect();
+    const twoCols = getComputedStyle(list).gridTemplateColumns.split(' ').length > 1;
+    const after = twoCols && Math.abs(r.top - card.getBoundingClientRect().top) < 4 ? x > r.left + r.width / 2 : y > r.top + r.height / 2;
+    const ref = after ? over.nextElementSibling : over;
+    if (ref !== card && ref !== card.nextElementSibling) list.insertBefore(card, ref);
+  };
+  // Scroll the page while the finger sits near the top or bottom edge.
+  const tick = () => {
+    if (ended) return;
+    const edge = 90, top = 70, bot = innerHeight - 110;
+    const v = y < top + edge ? -Math.ceil((top + edge - y) / 6) : y > bot - edge ? Math.ceil((y - (bot - edge)) / 6) : 0;
+    if (v) { scrollBy(0, Math.max(-24, Math.min(24, v))); place(); }
+    raf = requestAnimationFrame(tick);
+  };
+  raf = requestAnimationFrame(tick);
+  // Listen on the whole window: moving the card in the page would drop a capture held by the handle.
+  const id = e.pointerId;
+  const move = ev => { if (ev.pointerId !== id) return; ev.preventDefault(); x = ev.clientX; y = ev.clientY; place(); };
+  const end = ev => {
+    if (ev.pointerId !== id || ended) return;
+    ended = true; cancelAnimationFrame(raf);
+    removeEventListener('pointermove', move); removeEventListener('pointerup', end); removeEventListener('pointercancel', end);
+    card.classList.remove('dragging'); document.body.classList.remove('dragging-on');
+    // Swallow the click the browser sends after letting go, so the drop doesn't open a project.
+    const eat = c => { c.stopPropagation(); c.preventDefault(); };
+    addEventListener('click', eat, { capture: true, once: true });
+    setTimeout(() => removeEventListener('click', eat, { capture: true }), 350);
+    const after = $$('.proj', list).map(c => c.dataset.id);
+    if (after.join() !== before.join()) saveProjectOrder(after);
+  };
+  addEventListener('pointermove', move, { passive: false }); addEventListener('pointerup', end); addEventListener('pointercancel', end);
+});
+
 document.addEventListener('click', e => {
   const a = e.target.closest('[data-action]');
   if (a && a.tagName !== 'SELECT' && actions[a.dataset.action]) {
@@ -1690,10 +2094,12 @@ async function render(keepScroll) {
   const q = new URLSearchParams(qs || '');
   const y = scrollY;
   S.disposeHero?.(); S.disposeHero = null;
-  const html = { home: viewHome, projects: () => viewProjects(q), project: () => viewProject(arg), board: () => viewBoard(q), stock: () => viewStock(q), activity: viewActivity, settings: viewSettings, notifications: viewNotifications }[page]?.() ?? viewHome();
+  const html = { home: viewHome, projects: () => viewProjects(q), project: () => viewProject(arg), board: () => viewBoard(q), stock: () => viewStock(q), activity: viewActivity, settings: viewSettings, notifications: viewNotifications, tasks: () => viewTasks(q), task: () => viewTask(arg) }[page]?.() ?? viewHome();
   view.innerHTML = `<div>${html}</div>`;
   paintBell();
   $('#bell')?.classList.toggle('on', page === 'notifications');
+  if (page === 'task') wireTaskPage(arg);
+  const tb = $('#tasks-n'); if (tb) { const n = myOpenTasks().length; tb.textContent = n; tb.hidden = !n; }
   if (page === 'notifications') {
     paintPushCard();
     // Opened from a phone notification: #/notifications?open=<id>
@@ -1703,7 +2109,7 @@ async function render(keepScroll) {
       (async () => { if (!myNotifications().some(n => n.id === openId)) await refresh(); openNotification(openId); })();
     }
   }
-  const tab = page === 'project' ? 'projects' : page;
+  const tab = page === 'project' ? 'projects' : page === 'task' ? 'tasks' : page;
   $$('.tabbar a').forEach(a => a.classList.toggle('on', a.dataset.tab === tab));
   if (keepScroll) scrollTo(0, y); else scrollTo(0, 0);
   animateRings();

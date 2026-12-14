@@ -2,9 +2,9 @@
 // otherwise the local Node server in server.js.
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from './config.js';
 
-const COLS = ['projects', 'rooms', 'materials', 'log', 'orders', 'files', 'messages', 'notifications'];
+const COLS = ['projects', 'rooms', 'materials', 'log', 'orders', 'files', 'messages', 'notifications', 'tasks'];
 // Chats and notifications are personal (each person sees their own), so a backup restore leaves them alone.
-const RESTORE_COLS = ['projects', 'rooms', 'materials', 'log', 'orders', 'files'];
+const RESTORE_COLS = ['projects', 'rooms', 'materials', 'log', 'orders', 'files', 'tasks'];
 const BUCKET = 'room-files';
 
 export async function createBackend({ onStatus = () => {} } = {}) {
@@ -37,7 +37,7 @@ async function supabaseBackend(onStatus) {
       }
     } catch (e) {
       // Newer tables may not exist until the latest schema.sql has been run; the app keeps working without them.
-      if (['files', 'messages', 'notifications'].includes(table)) { console.warn(`${table}: ${e.message}`); return []; }
+      if (['files', 'messages', 'notifications', 'tasks'].includes(table)) { console.warn(`${table}: ${e.message}`); return []; }
       throw e;
     }
   }
